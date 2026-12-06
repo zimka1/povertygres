@@ -1,142 +1,75 @@
-# Povertygres – checklist
+# Povertygres
 
-A toy SQL database engine written in Rust, inspired by PostgreSQL.  
-Goal: implement core PostgreSQL architecture and algorithms.
+A small SQL database engine written in Rust, inspired by PostgreSQL.
 
----
+Povertygres is a project for learning how a database works from the inside. Run an `UPDATE`, follow the old and new row versions on disk, then see what a `ROLLBACK` makes visible and what a `VACUUM` can reclaim.
 
-## Current status
+[Quick start](#quick-start) · [SQL support](#sql-support) · [How it works](#how-it-works) · [Development](#development)
 
-* [x] In-memory table storage (initial prototype)
-* [x] Persistent catalog (`catalog.json`) with table definitions
-* [x] Heap-file storage (one `.tbl` file per table)
+## Quick start
 
-  * [x] Page layout with fixed-size pages (8KB)
-  * [x] `PageHeader`, `ItemId`, `TupleHeader`, `NullBitmap`
-  * [x] Row serialization (`insert_tuple`)
-  * [x] Row deserialization (`get_tuple`)
-  * [x] Automatic page extension when out of space (`append_page`)
-  * [x] Row deletion support (`delete_at` marks tuple as removed)
-  * [x] Row update support (`update_row` re-inserts modified tuple)
-  * [x] `scan_all_with_pos` to return `(page_no, slot_no, row)` for updates/deletes
+Install Rust with Cargo using a toolchain that supports Rust edition 2024. From a terminal:
 
-* [x] Table constraints
-  * [x] `PRIMARY KEY` (uniqueness + implicit `NOT NULL`)
-  * [x] `NOT NULL` columns
-  * [x] `DEFAULT` values
-  * [x] `FOREIGN KEY` (validated on `INSERT`/`UPDATE`/`DELETE`, no cascade yet)
+```sh
+git clone https://github.com/zimka1/povertygres.git
+cd povertygres
+cargo run --locked
+```
 
-* [x] `CREATE TABLE` support (writes catalog + creates heap file)
-* [x] `INSERT INTO` with/without column list (auto-fill missing columns with `NULL`, writes row into heap file)
-* [x] `SELECT` with specific columns and `SELECT *` (reads rows from heap files)
-* [x] `Value` types: `INT`, `TEXT`, `BOOL`, `NULL`
-* [x] Pretty table output
-* [x] Basic `WHERE` clause support
+Try this in a fresh database. Enter one statement per line and use lowercase SQL keywords. Type `exit` to leave.
 
-  * [x] Comparison operators: `=`, `!=`, `<`, `<=`, `>`, `>=`
-  * [x] Logical operators: `AND`, `OR`, `NOT` (with short-circuit evaluation)
-  * [x] Strict type checking (no implicit casts)
-  * [x] Error handling for unknown columns, type mismatch, invalid operations
+```text
+> create table books (id int primary key, title text not null)
+> insert into books values (1, "The Left Hand of Darkness")
+> begin
+BEGIN (xid = 2)
+> update books set title = "The Dispossessed" where id = 1
+> rollback
+ROLLBACK (xid = 2)
+> select title from books where id = 1
++---------------------------+
+| title                     |
++---------------------------+
+| The Left Hand of Darkness |
++---------------------------+
+> exit
+```
 
-* [x] `DELETE FROM ... WHERE ...` support with row count return (heap-backed)
-* [x] `UPDATE ... SET ... WHERE ...` support (heap-backed)
-* [x] `JOIN` support
+For a longer walkthrough, run [`commands.sql`](commands.sql). It exercises joins, indexes, transactions, and `VACUUM`.
 
-  * [x] `INNER JOIN` with `ON` conditions
-  * [x] `LEFT JOIN` with `NULL` fill for unmatched rows
+```sh
+cargo run --locked -- --file commands.sql
+```
 
-* [x] Indexes
-  * [x] `CREATE INDEX` (single and composite keys)
-  * [x] `BTreeIndex` structure backed by `BTreeMap`
-  * [x] Index maintenance on `INSERT`, `UPDATE`, `DELETE`
-  * [x] Index-based lookup for `SELECT`:
-    * [x] Equality lookups (`col = value`, composite `col1 = v1 AND col2 = v2`)
-    * [x] Range scans (`<`, `<=`, `>`, `>=`)
-  * [x] Fallback to full table scan when no usable index is found
+In file mode, separate statements with semicolons. Both modes keep database state in `data/` under the current working directory. Use a fresh working directory when rerunning the demo so its tables and indexes start from scratch.
 
-* [x] MVCC (multi-version concurrency control)
-  * [x] `xmin` / `xmax` in `TupleHeader`
-  * [x] `TransactionManager` assigns XIDs and tracks commit/rollback
-  * [x] Visibility rules (`is_visible(xid, tm)`)
-  * [x] `INSERT`: new tuple gets `xmin = xid`, visible only after commit
-  * [x] `DELETE`: sets `xmax = xid` instead of physical removal
-  * [x] `UPDATE`: old tuple gets `xmax = xid`, new version inserted with `xmin = xid`
-  * [x] Rollback discards uncommitted versions
-  * [x] Joins and scans return only visible versions (old + new until vacuum)
-  * [x] `VACUUM` support:
-    * [x] `TupleHeader::is_dead(tm)` detects tuples with committed `xmax`
-    * [x] `HeapFile::vacuum` scans pages, reclaims slots of dead tuples
-    * [x] Integrated `VACUUM table` command in executor
-    * [x] Frees space for new inserts
-    * [x] **Page compaction**: live tuples copied into fresh page layout, 
-          dead tuples and gaps removed, ensuring contiguous free space
-    * [x] **Index cleanup**: dangling entries removed from all BTree indexes
-  * [x] **Snapshots & Isolation**
-    * [x] `Snapshot` struct records `xmax` and active XIDs
-    * [x] Each `BEGIN` captures a snapshot from `TransactionManager`
-    * [x] `TupleHeader::is_visible(xid, snapshot, tm)` enforces snapshot rules
-    * [x] **READ COMMITTED**: every statement uses a fresh snapshot, sees only committed rows at execution time
-    * [x] **REPEATABLE READ**: all statements in a transaction share the same snapshot, guaranteeing stable view for the whole transaction
+## SQL support
 
----
+| Area | Supported |
+| --- | --- |
+| Tables and rows | `CREATE TABLE`, single-row `INSERT`, `SELECT`, `UPDATE`, `DELETE` |
+| Values and constraints | `INT`, `TEXT`, `BOOL`, `NULL` values, `PRIMARY KEY`, `NOT NULL`, `DEFAULT`, and foreign keys |
+| Filtering and joins | `WHERE` comparisons and `AND`, `OR`, `NOT` with strict type checking. `INNER JOIN` and `LEFT JOIN` with `ON` conditions |
+| Indexes | `CREATE INDEX` on one or more columns. Equality lookups and single-column range scans for supported predicates |
+| Transactions | `BEGIN`, `COMMIT`, `ROLLBACK`, and autocommit for writes to rows. `READ COMMITTED` by default, with `REPEATABLE READ` available per transaction or as the session default |
+| Maintenance | `VACUUM table_name` compacts heap pages and updates index entries |
 
-## Planned architecture
+## How it works
 
-### Planner (AST → Logical Plan)
-- [ ] Define `LogicalPlan` (projection, selection, scan)
-- [ ] Convert `Query` to `LogicalPlan`
+The parser turns SQL into a `Query` syntax tree. The executor dispatches that tree directly to the code for each statement. For a single-table `SELECT`, the executor tries an eligible index and falls back to a heap scan when it cannot use one. The entry points are in the [parser](src/parser/main.rs) and [executor](src/executer/executer.rs).
 
-### Expression system
-- [ ] `Expr` tree (`BinaryOp`, `Column`, `Literal`)
-- [ ] Expression evaluation on rows
+**On disk.** The catalog stores schema, index definitions, and transaction statuses in `data/catalog.json`. Each table has its own `.tbl` heap file, split into 8 KiB pages. Slots point to tuples inside a page, and tuples carry a null bitmap. The engine rebuilds its in-memory `BTreeMap` indexes from heap files at startup. See the [engine](src/engine.rs) and [page layout](src/storage/page.rs).
 
-### Executor (PhysicalPlan → Rows)
-- [ ] Define `PhysicalPlan`
-- [ ] Sequential scan
-- [ ] Filter execution
-- [ ] Projection operator
+**Row visibility.** Tuple headers carry `xmin` and `xmax` transaction IDs. An update marks the old version and writes a new one. The visibility check uses transaction status and a snapshot to decide which version a statement can read. The engine takes a fresh snapshot for statements under `READ COMMITTED` and saves a transaction snapshot at `BEGIN` under `REPEATABLE READ`. See the [tuple header](src/storage/tuple_header.rs) and [transaction manager](src/types/transaction_types.rs).
 
----
+**Space reuse.** `VACUUM` compacts pages by copying surviving tuples into a fresh page layout, then updates index entries to account for moved and removed tuples. See the [heap file](src/storage/heap_file.rs).
 
-## Storage Engine
-* [ ] Storage trait (`Storage` abstraction over in-memory / heap files)
-* [ ] Better row identifier (`RID { page_no, slot_no }`)
+## Development
 
----
+```sh
+cargo test --locked
+```
 
-## Query Optimizer
-- [ ] Cost model
-- [ ] Plan rewriting rules
-- [ ] Index usage decision
-- [ ] Join ordering strategies
+The automated tests cover [SQL parsing](tests). Use the bundled SQL script to try storage, transaction, and query execution behavior through the CLI.
 
----
-
-## Concurrency & Transactions
-- [ ] Simple locks
-- [ ] WAL (write-ahead logging)
-
----
-
-## Testing & Tooling
-- [ ] Integration tests (SQL scripts)
-- [ ] Unit tests (planner, executor, expressions)
-- [ ] Benchmarks
-- [ ] CLI improvements (command history, syntax help)
-
----
-
-## Interface
-- [ ] SQL REPL with `rustyline`
-- [ ] HTTP API for external access
-- [ ] Web frontend (playground-style)
-
----
-
-## Documentation
-- [ ] Getting started guide
-- [ ] Supported SQL syntax
-- [ ] Internal architecture overview
-- [ ] Dev guide (how to add new features)
-
----
+Povertygres currently runs as a single local process with one active transaction at a time. Its roadmap includes a separate query planner and optimizer, broader SQL support, concurrent sessions, and write-ahead logging for crash recovery.
